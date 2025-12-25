@@ -21,6 +21,27 @@ export class AuthController {
     @ApiResponse({
         status: 200,
         description: 'Returns JWT token after successful LDAP authentication',
+        schema: {
+            type: 'object',
+            properties: {
+                access_token: { type: 'string' },
+                token_type: { type: 'string' },
+                expires_in: { type: 'number' },
+                user: {
+                    type: 'object',
+                    properties: {
+                        id: { type: 'string' },
+                        email: { type: 'string' },
+                        displayName: { type: 'string' },
+                        firstName: { type: 'string' },
+                        lastName: { type: 'string' },
+                        groups: { type: 'array', items: { type: 'string' } },
+                        roles: { type: 'array', items: { type: 'string' } },
+                        currentRole: { type: 'string' },
+                    },
+                },
+            },
+        },
     })
     async ldapLogin(@Body() loginDto: LoginDto, @Res() res: Response) {
         try {

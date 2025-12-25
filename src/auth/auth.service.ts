@@ -31,6 +31,9 @@ export class AuthService {
                 displayName: user.displayName,
                 firstName: user.firstName,
                 lastName: user.lastName,
+                groups: user.groups,
+                roles: user.roles,
+                currentRole: user.currentRole,
             },
         };
     }
@@ -72,7 +75,9 @@ export class AuthService {
             });
 
             if (directBindSuccess) {
-                return { access_token: this.jwtService.sign({ sub: email }) };
+                // Strategy 1 succeeded: Fetch user attributes
+                const profile = await this.fetchLdapUserProfile(client, email);
+                return this.generateToken(profile);
             }
 
             // Strategy 2: Admin Search-then-Bind (Fallback)
@@ -99,7 +104,7 @@ export class AuthService {
                 client.search(searchBase, {
                     filter: `(|(userPrincipalName=${email})(mail=${email})(cn=${email}))`,
                     scope: 'sub',
-                    attributes: ['dn']
+                    attributes: ['dn', 'displayName', 'givenName', 'sn', 'mail', 'memberOf']
                 }, (err, res) => {
                     if (err) return reject(err);
                     res.on('searchEntry', (entry) => results.push(entry.object));
@@ -121,7 +126,8 @@ export class AuthService {
             });
 
             console.log(`Login successful via Strategy 2 for ${userEntry.dn}`);
-            return { access_token: this.jwtService.sign({ sub: email }) };
+            const profile = this.mapLdapToProfile(userEntry);
+            return this.generateToken(profile);
 
         } catch (error) {
             console.error('LDAP Login Flow failed:', error.message);
@@ -131,13 +137,96 @@ export class AuthService {
         }
     }
 
+    private async fetchLdapUserProfile(client: ldap.Client, email: string): Promise<any> {
+        const searchBase = 'DC=venkat,DC=onmicrosoft,DC=com';
+        console.log(`Searching for profile: ${email} in ${searchBase}`);
+
+        return new Promise((resolve, reject) => {
+            const results = [];
+            client.search(searchBase, {
+                filter: `(|(userPrincipalName=${email})(mail=${email})(cn=${email}))`,
+                scope: 'sub',
+                attributes: ['dn', 'displayName', 'givenName', 'sn', 'mail', 'memberOf']
+            }, (err, res) => {
+                if (err) return reject(err);
+                res.on('searchEntry', (entry) => {
+                    if (entry && entry.object) {
+                        results.push(entry.object);
+                    }
+                });
+                res.on('error', (err) => reject(err));
+                res.on('end', () => {
+                    if (results.length === 0) {
+                        console.warn(`Profile search returned 0 results for ${email}. Using minimal profile.`);
+                        return resolve({
+                            id: email,
+                            email: email,
+                            groups: [],
+                            roles: ['User'],
+                            currentRole: 'User'
+                        });
+                    }
+                    resolve(this.mapLdapToProfile(results[0]));
+                });
+            });
+        });
+    }
+
+    private mapLdapToProfile(user: any): any {
+        if (!user) {
+            return { email: 'unknown', groups: [], roles: ['User'], currentRole: 'User' };
+        }
+
+        const groups = this.parseMemberOf(user.memberOf);
+        const roles = this.mapGroupsToRoles(groups);
+
+        return {
+            id: user.mail || user.userPrincipalName || user.cn || user.dn,
+            email: user.mail || user.userPrincipalName,
+            displayName: user.displayName || user.cn,
+            firstName: user.givenName,
+            lastName: user.sn,
+            groups: groups,
+            roles: roles,
+            currentRole: roles.length > 0 ? roles[0] : 'User',
+        };
+    }
+
+    private parseMemberOf(memberOf: any): string[] {
+        if (!memberOf) return [];
+        const groups = Array.isArray(memberOf) ? memberOf : [memberOf];
+        return groups.map(groupDn => {
+            const match = groupDn.match(/CN=([^,]+)/);
+            return match ? match[1] : groupDn;
+        });
+    }
+
+    private mapGroupsToRoles(groups: string[]): string[] {
+        const roleMap: { [key: string]: string } = {
+            'AAD DC Administrators': 'Admin',
+            'Domain Admins': 'Admin',
+            'Enterprise Admins': 'Admin',
+            // Add more mappings as needed
+        };
+
+        const roles = groups
+            .map(group => roleMap[group])
+            .filter(role => !!role);
+
+        // Deduplicate and ensure at least 'User' role
+        const uniqueRoles = Array.from(new Set(roles));
+        if (uniqueRoles.length === 0) uniqueRoles.push('User');
+        return uniqueRoles;
+    }
+
     async loginWithAzureAd(email: string, password: string) {
         const result = await this.azureAdService.validateCredentials(email, password);
-
-        // Use generateToken to create standard JWT for our app
         return this.generateToken({
             email: result.email,
-            id: result.email, // Use email as ID if no other ID is available
+            id: result.email,
+            groups: [],
+            roles: ['User'],
+            currentRole: 'User'
         });
     }
 }
